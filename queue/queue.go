@@ -1477,7 +1477,11 @@ func (q *Queue) createAt(team, kind, key string, spec Spec, links Links, budget 
 				if h != hash {
 					return ErrKeyConflict
 				}
-				job.ID = id
+				j, err := getFrom(tx, team, id)
+				if err != nil {
+					return err
+				}
+				job = j
 				return nil
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -1586,16 +1590,23 @@ func (q *Queue) createAt(team, kind, key string, spec Spec, links Links, budget 
 			}
 		}
 		created = true
+		j, err := getFrom(tx, team, job.ID)
+		if err != nil {
+			return err
+		}
+		job = j
 		return nil
 	})
 	if err != nil {
 		return Job{}, false, err
 	}
+	// After the commit: a runner woken before it could not take the job yet,
+	// and the job answered above was read while this transaction held the
+	// write lock, so no take can have changed it.
 	if created {
 		q.wake()
 	}
-	job, err = q.Get(team, job.ID)
-	return job, created, err
+	return job, created, nil
 }
 
 // B15: the verdict and findings columns are no longer read (review is a normal
@@ -1673,18 +1684,23 @@ func scanAttempt(s scanner) (Attempt, error) {
 }
 
 // Get reads one job of team, with its attempts, oldest first.
-func (q *Queue) Get(team, id string) (Job, error) {
-	j, err := scanJob(q.db.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE id = ? AND team = ?`, id, team))
+func (q *Queue) Get(team, id string) (Job, error) { return getFrom(q.db, team, id) }
+
+// getFrom is Get from one reader: the database, or the transaction that is
+// writing the job. create reads a job it has just made through its own
+// transaction, so the state it answers is the state it wrote (createAt).
+func getFrom(db querier, team, id string) (Job, error) {
+	j, err := scanJob(db.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE id = ? AND team = ?`, id, team))
 	if errors.Is(err, sql.ErrNoRows) {
 		return j, ErrNotFound
 	}
 	if err != nil {
 		return j, fmt.Errorf("queue: read job: %w", err)
 	}
-	if j.Workspace, err = workspaceOf(q.db, j); err != nil {
+	if j.Workspace, err = workspaceOf(db, j); err != nil {
 		return j, err
 	}
-	rows, err := q.db.Query(`SELECT `+attemptCols+` FROM attempts WHERE job = ? ORDER BY number`, id)
+	rows, err := db.Query(`SELECT `+attemptCols+` FROM attempts WHERE job = ? ORDER BY number`, id)
 	if err != nil {
 		return j, fmt.Errorf("queue: read attempts: %w", err)
 	}
@@ -1761,6 +1777,7 @@ func (q *Queue) List(team string, f Filter, limit int) ([]Job, error) {
 
 type querier interface {
 	QueryRow(string, ...any) *sql.Row
+	Query(string, ...any) (*sql.Rows, error)
 }
 
 const workspaceCols = `id, runner, kind, folder, repo, base, snapshot, created, closed, removed, removal_error`

@@ -149,6 +149,62 @@ func takeEither(q *Queue, r Runner) (Job, Attempt, bool, error) {
 	return j, a, ok, err
 }
 
+// A job a runner takes the instant it is made is still answered as queued.
+// create reads the job back inside the transaction that writes it, so no take
+// can land between the write and the read (#202: a new apply answered
+// "202 running" because the built-in runner took it before create read it
+// back). TestStates already asserts this state for a quiet queue; this holds
+// it while runners take.
+func TestCreateAnswersTheJobItMade(t *testing.T) {
+	q, _ := open(t)
+	r := runner(t, q, MaxTurnsAtOnce)
+
+	// Takers that finish what they take, so the runner always has room and
+	// every create below is made while a take may land.
+	stop := make(chan struct{})
+	var takers sync.WaitGroup
+	for range 2 {
+		takers.Add(1)
+		go func() {
+			defer takers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				j, a, ok, err := takeEither(q, r)
+				if err != nil || !ok {
+					continue
+				}
+				q.End(r.ID, a.ID, a.Number, Finish{Status: Finished})
+				_ = j
+			}
+		}()
+	}
+	t.Cleanup(func() {
+		close(stop)
+		takers.Wait()
+	})
+
+	for i := range 200 {
+		j, created, err := q.Create(DefaultTeam, KindTurn, "",
+			Spec{Harness: "claude", Folder: "/x", Prompt: "hi"}, Links{})
+		if err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+		if !created {
+			t.Fatalf("create %d: answered an older job", i)
+		}
+		if j.State != Queued {
+			t.Fatalf("create %d answered state %q for the job it had just made, want %q", i, j.State, Queued)
+		}
+		if len(j.Attempts) != 0 {
+			t.Fatalf("create %d answered %d attempt(s) for the job it had just made, want none", i, len(j.Attempts))
+		}
+	}
+}
+
 // A finish sent twice answers the same; a different finish of the same
 // attempt is refused; a status that is not an end is refused.
 func TestFinishIdempotent(t *testing.T) {
